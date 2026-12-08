@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkCommand, checkJsonFields, combineGates } from "./gate.mjs";
 
@@ -11,11 +11,30 @@ const DEFAULT_CONFIG = {
   scope: { allowed: [], protected: [] },
 };
 
+const WORKFLOW_EXT = /\.(ts|mts|mjs|js)$/;
+
 export function defineWorkflow(def) {
   if (!def?.name || !Array.isArray(def?.steps) || def.steps.length === 0) {
     throw new Error("defineWorkflow requires a name and a non-empty steps array.");
   }
   return def;
+}
+
+/** Infer whether a step is code (has run) or llm (no run, has prompt/promptFile). */
+export function stepKind(step) {
+  if (typeof step.run === "function") return "code";
+  return "llm";
+}
+
+/** Resolve a step's prompt path relative to its workflow folder first, then repo root. */
+export function resolvePromptPath(wf, step) {
+  const raw = step.prompt ?? step.promptFile;
+  if (!raw) return null;
+  if (wf._baseDir) {
+    const local = resolve(wf._baseDir, raw);
+    if (existsSync(local)) return local;
+  }
+  return resolve(raw);
 }
 
 export function loadConfig(configPath = "config.json") {
@@ -24,21 +43,42 @@ export function loadConfig(configPath = "config.json") {
   return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(full, "utf8")) };
 }
 
-/** Dynamically load all workflow files (.ts, .mts, .mjs, .js) from a directory. */
+/**
+ * Dynamically load workflows from a directory. Supports both:
+ *   - Self-contained folders: workflows/<name>/workflow.{ts,mts,mjs,js}
+ *   - Single files:           workflows/<name>.{ts,mts,mjs,js}
+ */
 export async function loadWorkflows(dir) {
   const config = loadConfig();
   const target = resolve(dir ?? config.workflowsDir ?? "workflows");
   const workflows = {};
   if (!existsSync(target)) return workflows;
 
-  const files = readdirSync(target)
-    .filter((f) => /\.(ts|mts|mjs|js)$/.test(f) && !f.endsWith(".d.ts"))
-    .sort();
+  const entries = readdirSync(target).sort();
+  for (const entry of entries) {
+    const full = join(target, entry);
+    const stat = statSync(full);
+    let filePath = null;
+    let baseDir = null;
 
-  for (const file of files) {
-    const mod = await import(pathToFileURL(join(target, file)).href);
+    if (stat.isDirectory()) {
+      const candidate = ["workflow.ts", "workflow.mts", "workflow.mjs", "workflow.js"]
+        .map((f) => join(full, f))
+        .find((p) => existsSync(p));
+      if (candidate) {
+        filePath = candidate;
+        baseDir = full;
+      }
+    } else if (WORKFLOW_EXT.test(entry) && !entry.endsWith(".d.ts")) {
+      filePath = full;
+      baseDir = resolve(".");
+    }
+
+    if (!filePath) continue;
+    const mod = await import(pathToFileURL(filePath).href);
     const wf = mod.default ?? mod.workflow;
     if (wf && typeof wf.name === "string" && Array.isArray(wf.steps)) {
+      wf._baseDir = baseDir;
       workflows[wf.name] = wf;
     }
   }
@@ -116,22 +156,21 @@ export function runDoctor(workflows, config = loadConfig()) {
 
   for (const wf of wfList) {
     for (const step of wf.steps) {
-      if (step.kind === "llm") {
-        const ok = Boolean(step.promptFile && existsSync(resolve(step.promptFile)));
+      const kind = stepKind(step);
+      if (kind === "llm") {
+        const resolved = resolvePromptPath(wf, step);
+        const ok = Boolean(resolved && existsSync(resolved));
+        const display = resolved ? relative(resolve("."), resolved) : String(step.prompt ?? step.promptFile ?? "missing");
         checks.push({
-          name: `prompt:${wf.name}.${step.id}`,
+          name: `llm:${wf.name}.${step.id}`,
           passed: ok,
-          detail: ok
-            ? `Found ${step.promptFile}`
-            : `Missing promptFile for LLM step ${wf.name}.${step.id}: ${step.promptFile}`,
+          detail: ok ? `Found ${display}` : `Missing prompt for LLM step ${wf.name}.${step.id}: ${display}`,
         });
-      }
-      if (step.kind === "code") {
-        const ok = typeof step.run === "function";
+      } else {
         checks.push({
           name: `code:${wf.name}.${step.id}`,
-          passed: ok,
-          detail: ok ? `Handler registered for ${wf.name}.${step.id}` : `Missing run() on code step ${wf.name}.${step.id}`,
+          passed: true,
+          detail: `Handler registered for ${wf.name}.${step.id}`,
         });
       }
     }
@@ -174,13 +213,7 @@ async function runStepGate(step, ctx) {
   return checks;
 }
 
-/**
- * Advance a run deterministically until it either:
- * - hits an LLM step (prints the exact prompt + artifact contract and stops),
- * - hits a needs_input pause gate,
- * - fails a deterministic gate, or
- * - finishes the workflow.
- */
+/** Advance a run deterministically until the next LLM step, needs_input, failure, or completion. */
 export async function advanceRun(wf, runId, config = loadConfig()) {
   const manifest = loadManifest(config, runId);
   const ctx = makeContext(config, manifest);
@@ -188,7 +221,8 @@ export async function advanceRun(wf, runId, config = loadConfig()) {
   while (manifest.currentStepIndex < wf.steps.length) {
     const step = wf.steps[manifest.currentStepIndex];
 
-    if (step.kind === "llm") {
+    if (stepKind(step) === "llm") {
+      const promptPath = resolvePromptPath(wf, step);
       manifest.status = "waiting_for_llm";
       saveManifest(config, manifest);
       console.log(
@@ -199,7 +233,7 @@ export async function advanceRun(wf, runId, config = loadConfig()) {
             workflow: wf.name,
             step: step.id,
             description: step.description,
-            promptFile: step.promptFile,
+            promptFile: promptPath ? relative(resolve("."), promptPath) : null,
             inputPath: step.inputFile ? join(ctx.runDir, step.inputFile) : null,
             outputPath: step.outputFile ? join(ctx.runDir, step.outputFile) : null,
             requiredFields: step.requiredFields ?? [],
@@ -212,7 +246,6 @@ export async function advanceRun(wf, runId, config = loadConfig()) {
       return manifest;
     }
 
-    if (!step.run) throw new Error(`Code step ${step.id} is missing run()`);
     const result = await step.run(ctx);
     const envelope = { ...result, step: step.id, timestamp: nowIso() };
 

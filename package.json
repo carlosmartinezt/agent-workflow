@@ -1,6 +1,6 @@
 {
   "name": "agent-workflow",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Zero-dependency deterministic + LLM workflow runner and contract library for coding agents (no LLM API keys).",
   "exports": {

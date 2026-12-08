@@ -1,5 +1,3 @@
-export type StepKind = "code" | "llm";
-
 export type StepStatus = "pass" | "fail" | "needs_input";
 
 export interface Envelope<T = Record<string, unknown>> {
@@ -46,13 +44,20 @@ export interface StepContext {
 
 export interface StepDef {
   id: string;
-  kind: StepKind;
   description: string;
-  promptFile?: string;
-  inputFile?: string;
-  outputFile?: string;
-  requiredFields?: string[];
+  /** Code step handler. If omitted and `prompt` is provided, the step runs as an LLM step. */
   run?: (ctx: StepContext) => Promise<Omit<Envelope, "step" | "timestamp">>;
+  /** Markdown prompt path for LLM steps (resolved relative to the workflow folder, or repo root). */
+  prompt?: string;
+  /** Alias for `prompt`. */
+  promptFile?: string;
+  /** Optional temporary JSON artifact (in runDir) this step reads. */
+  inputFile?: string;
+  /** Optional temporary JSON artifact (in runDir) this step writes. */
+  outputFile?: string;
+  /** Optional top-level JSON keys that must exist in outputFile for the gate to pass. */
+  requiredFields?: string[];
+  /** Optional custom deterministic gate run after the step finishes. */
   gate?: (ctx: StepContext) => Promise<GateResult>;
 }
 

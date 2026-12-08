@@ -10,6 +10,7 @@ import {
   loadWorkflows,
   runDoctor,
   startRun,
+  stepKind,
   verifyLlmGate,
 } from "../src/runner.mjs";
 
@@ -61,7 +62,7 @@ if (cmd === "list") {
     process.exit(0);
   }
   for (const wf of list) {
-    const chain = wf.steps.map((s) => `${s.id}[${s.kind}]`).join(" -> ");
+    const chain = wf.steps.map((s) => `${s.id}[${stepKind(s)}]`).join(" -> ");
     console.log(`${wf.name}: ${wf.description}\n  ${chain}`);
   }
   process.exit(0);
