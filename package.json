@@ -1,0 +1,25 @@
+{
+  "name": "agent-workflow",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-dependency deterministic + LLM workflow runner and contract library for coding agents (no LLM API keys).",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "bin": {
+    "agent-workflow": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "template/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "license": "MIT"
+}
