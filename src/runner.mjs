@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { checkCommand, checkJsonFields, combineGates } from "./gate.mjs";
+import { checkCommand, checkJsonFields, combineGates, evaluateDeclarativeGates } from "./gate.mjs";
+import { parseYaml } from "./yaml.mjs";
 
 const DEFAULT_CONFIG = {
   project: "workflow-client",
@@ -12,6 +13,7 @@ const DEFAULT_CONFIG = {
 };
 
 const WORKFLOW_EXT = /\.(ts|mts|mjs|js)$/;
+const YAML_EXT = /\.(yaml|yml)$/;
 
 export function defineWorkflow(def) {
   if (!def?.name || !Array.isArray(def?.steps) || def.steps.length === 0) {
@@ -22,8 +24,62 @@ export function defineWorkflow(def) {
 
 /** Infer whether a step is code (has run) or llm (no run, has prompt/promptFile). */
 export function stepKind(step) {
-  if (typeof step.run === "function") return "code";
+  if (typeof step.run === "function" || step._handlerError) return "code";
   return "llm";
+}
+
+async function resolveModuleFunction(ref, baseDir) {
+  const [rawPath, exportName] = String(ref).split("#");
+  const fullPath = resolve(baseDir, rawPath);
+  if (!existsSync(fullPath)) {
+    return { fn: null, error: `Missing module: ${relative(resolve("."), fullPath)}` };
+  }
+  const mod = await import(pathToFileURL(fullPath).href);
+  const fn = exportName ? mod[exportName] : (mod.default ?? mod.run);
+  if (typeof fn !== "function") {
+    const label = exportName ? `export "${exportName}"` : "default export";
+    return { fn: null, error: `Module ${relative(resolve("."), fullPath)} has no function ${label}` };
+  }
+  return { fn, error: null };
+}
+
+async function loadYamlWorkflow(filePath, baseDir) {
+  const raw = parseYaml(readFileSync(filePath, "utf8"));
+  if (!raw || typeof raw.name !== "string" || !Array.isArray(raw.steps) || raw.steps.length === 0) {
+    throw new Error(`Invalid YAML workflow in ${filePath}: requires name and non-empty steps array.`);
+  }
+  const steps = [];
+  for (const s of raw.steps) {
+    const step = {
+      id: s.id,
+      description: s.description ?? "",
+      prompt: s.prompt ?? s.promptFile,
+      inputFile: s.inputFile ?? s.input,
+      outputFile: s.outputFile ?? s.output,
+      requiredFields: s.requiredFields ?? s.required,
+      gates: Array.isArray(s.gates) ? s.gates : undefined,
+    };
+    if (typeof s.run === "string") {
+      const { fn, error } = await resolveModuleFunction(s.run, baseDir);
+      if (fn) step.run = fn;
+      else step._handlerError = error;
+    }
+    if (typeof s.gate === "string") {
+      const { fn, error } = await resolveModuleFunction(s.gate, baseDir);
+      if (fn) step.gate = fn;
+      else step._gateError = error;
+    }
+    steps.push(step);
+  }
+  return {
+    name: raw.name,
+    description: raw.description ?? "",
+    schedule: raw.schedule,
+    timezone: raw.timezone,
+    steps,
+    _baseDir: baseDir,
+    _sourceFile: filePath,
+  };
 }
 
 /** Resolve a step's prompt path relative to its workflow folder first, then repo root. */
@@ -44,9 +100,9 @@ export function loadConfig(configPath = "config.json") {
 }
 
 /**
- * Dynamically load workflows from a directory. Supports both:
- *   - Self-contained folders: workflows/<name>/workflow.{ts,mts,mjs,js}
- *   - Single files:           workflows/<name>.{ts,mts,mjs,js}
+ * Dynamically load workflows from a directory. Supports:
+ *   - Self-contained folders: workflows/<name>/workflow.{yaml,yml,ts,mts,mjs,js}
+ *   - Single files:           workflows/<name>.{yaml,yml,ts,mts,mjs,js}
  */
 export async function loadWorkflows(dir) {
   const config = loadConfig();
@@ -62,24 +118,30 @@ export async function loadWorkflows(dir) {
     let baseDir = null;
 
     if (stat.isDirectory()) {
-      const candidate = ["workflow.ts", "workflow.mts", "workflow.mjs", "workflow.js"]
+      const candidate = ["workflow.yaml", "workflow.yml", "workflow.ts", "workflow.mts", "workflow.mjs", "workflow.js"]
         .map((f) => join(full, f))
         .find((p) => existsSync(p));
       if (candidate) {
         filePath = candidate;
         baseDir = full;
       }
-    } else if (WORKFLOW_EXT.test(entry) && !entry.endsWith(".d.ts")) {
+    } else if ((YAML_EXT.test(entry) || WORKFLOW_EXT.test(entry)) && !entry.endsWith(".d.ts")) {
       filePath = full;
       baseDir = resolve(".");
     }
 
     if (!filePath) continue;
-    const mod = await import(pathToFileURL(filePath).href);
-    const wf = mod.default ?? mod.workflow;
-    if (wf && typeof wf.name === "string" && Array.isArray(wf.steps)) {
-      wf._baseDir = baseDir;
+    if (YAML_EXT.test(filePath)) {
+      const wf = await loadYamlWorkflow(filePath, baseDir);
       workflows[wf.name] = wf;
+    } else {
+      const mod = await import(pathToFileURL(filePath).href);
+      const wf = mod.default ?? mod.workflow;
+      if (wf && typeof wf.name === "string" && Array.isArray(wf.steps)) {
+        wf._baseDir = baseDir;
+        wf._sourceFile = filePath;
+        workflows[wf.name] = wf;
+      }
     }
   }
   return workflows;
@@ -169,8 +231,15 @@ export function runDoctor(workflows, config = loadConfig()) {
       } else {
         checks.push({
           name: `code:${wf.name}.${step.id}`,
-          passed: true,
-          detail: `Handler registered for ${wf.name}.${step.id}`,
+          passed: !step._handlerError,
+          detail: step._handlerError ?? `Handler registered for ${wf.name}.${step.id}`,
+        });
+      }
+      if (step._gateError) {
+        checks.push({
+          name: `gate:${wf.name}.${step.id}`,
+          passed: false,
+          detail: step._gateError,
         });
       }
     }
@@ -205,6 +274,10 @@ async function runStepGate(step, ctx) {
   const checks = [];
   if (step.outputFile) {
     checks.push(checkJsonFields(join(ctx.runDir, step.outputFile), step.requiredFields ?? []));
+  }
+  if (Array.isArray(step.gates) && step.gates.length > 0) {
+    const declarative = evaluateDeclarativeGates(step.gates, ctx, step);
+    checks.push(...declarative.checks);
   }
   if (step.gate) {
     const custom = await step.gate(ctx);

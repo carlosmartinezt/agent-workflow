@@ -18,7 +18,7 @@ npx agent-workflow init
 
 ## Recommended client structure
 
-Each workflow owns its own folder (`workflows/<name>/workflow.ts`), with its steps and prompts right next to it. Single-file workflows (`workflows/<name>.ts`) also work.
+Each workflow owns its own folder (`workflows/<name>/workflow.yaml` or `workflow.ts`), with its steps and prompts right next to it. Single-file workflows (`workflows/<name>.yaml` or `.ts`) also work.
 
 ```text
 my-project/
@@ -26,15 +26,44 @@ my-project/
 ├── config.json                # Optional config + allowed/protected git scopes
 └── workflows/
     ├── routine/
-    │   ├── workflow.ts        # Steps with `run(ctx)` are code; steps with `prompt` are LLM
+    │   ├── workflow.yaml      # Steps with `run:` are code; steps with `prompt:` are LLM
+    │   ├── steps/
+    │   │   └── prepare.ts
     │   └── prompts/
     │       └── analyze.md
     └── factory/
-        ├── workflow.ts
+        ├── workflow.yaml
         └── prompts/
             ├── triage.md
             └── implement.md
 ```
+
+### YAML workflow format
+
+`workflow.yaml` lets you declare steps and deterministic gates without TypeScript boilerplate:
+
+```yaml
+name: morning-brief
+description: Daily morning brief
+steps:
+  - id: prepare
+    run: ./steps/prepare.ts#prepare
+    output: context.json
+    required: [date, sources]
+  - id: collect
+    prompt: ./prompts/collect.md
+    input: context.json
+    output: raw-brief.json
+    required: [calendar, gmail, sourceStatus]
+    gates:
+      - arrays: [calendar, gmail]
+      - mapValuesIn:
+          field: sourceStatus
+          keysFrom: context.json#sources
+          allowed: [ok, empty, error]
+```
+
+Supported declarative gates: `nonEmpty`, `arrays`, `maxLength`, `maxChars`, `fileExists`, `mapValuesIn`, `gitScope`, and `command`. Custom TypeScript gates remain supported via `gate: ./steps/file.ts#fn`.
 
 ## CLI commands
 
