@@ -57,6 +57,8 @@ export interface StepDef {
   outputFile?: string;
   /** Optional top-level JSON keys that must exist in outputFile for the gate to pass. */
   requiredFields?: string[];
+  /** Optional declarative gate rules (supported in workflow.yaml and workflow.ts). */
+  gates?: Record<string, unknown>[];
   /** Optional custom deterministic gate run after the step finishes. */
   gate?: (ctx: StepContext) => Promise<GateResult>;
 }
@@ -64,6 +66,8 @@ export interface StepDef {
 export interface WorkflowDef {
   name: string;
   description: string;
+  schedule?: string;
+  timezone?: string;
   steps: StepDef[];
 }
 
@@ -84,6 +88,8 @@ export function checkJsonFields(filePath: string, requiredFields?: string[]): Ga
 export function checkGitScope(allowed?: string[], protectedPaths?: string[], baseRef?: string): GateCheck;
 export function checkCommand(name: string, cmd: string, args: string[], expectedExitCodes?: number[]): GateCheck;
 export function combineGates(checks: GateCheck[]): GateResult;
+export function evaluateDeclarativeGates(gateSpecs: Record<string, unknown>[], ctx: StepContext, step: StepDef): GateResult;
+export function parseYaml(input: string): unknown;
 export function loadConfig(configPath?: string): WorkflowConfig;
 export function runDoctor(workflows: Record<string, WorkflowDef>, config?: WorkflowConfig): boolean;
 export function startRun(wf: WorkflowDef, dryRun: boolean, config?: WorkflowConfig): RunManifest;

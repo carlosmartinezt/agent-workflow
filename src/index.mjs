@@ -1,4 +1,5 @@
-export { checkJsonFields, checkGitScope, checkCommand, combineGates } from "./gate.mjs";
+export { checkJsonFields, checkGitScope, checkCommand, combineGates, evaluateDeclarativeGates } from "./gate.mjs";
+export { parseYaml } from "./yaml.mjs";
 export {
   defineWorkflow,
   loadConfig,
