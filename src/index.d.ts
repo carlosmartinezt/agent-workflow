@@ -33,11 +33,19 @@ export interface WorkflowConfig {
   [key: string]: unknown;
 }
 
+export interface HumanInput {
+  step: string;
+  question: string;
+  answer: string;
+  timestamp: string;
+}
+
 export interface StepContext {
   runId: string;
   runDir: string;
   config: WorkflowConfig;
   dryRun: boolean;
+  humanInput?: HumanInput;
   readArtifact: <T = unknown>(fileName: string) => T;
   writeArtifact: (fileName: string, data: unknown) => string;
 }
@@ -80,6 +88,7 @@ export interface RunManifest {
   updatedAt: string;
   currentStepIndex: number;
   completedSteps: string[];
+  humanInputs?: HumanInput[];
   envelopes: Record<string, Envelope>;
 }
 
@@ -93,6 +102,7 @@ export function parseYaml(input: string): unknown;
 export function loadConfig(configPath?: string): WorkflowConfig;
 export function runDoctor(workflows: Record<string, WorkflowDef>, config?: WorkflowConfig): boolean;
 export function startRun(wf: WorkflowDef, dryRun: boolean, config?: WorkflowConfig): RunManifest;
+export function recordHumanInput(wf: WorkflowDef, runId: string, answer: string, config?: WorkflowConfig): RunManifest;
 export function advanceRun(wf: WorkflowDef, runId: string, config?: WorkflowConfig): Promise<RunManifest>;
 export function verifyLlmGate(wf: WorkflowDef, stepId: string, runId: string, config?: WorkflowConfig): Promise<RunManifest>;
 export function listRuns(config?: WorkflowConfig): RunManifest[];

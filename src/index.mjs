@@ -6,6 +6,7 @@ export {
   loadWorkflows,
   loadManifest,
   saveManifest,
+  recordHumanInput,
   runDoctor,
   startRun,
   advanceRun,
