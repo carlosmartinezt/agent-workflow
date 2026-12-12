@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkCommand, checkJsonFields, combineGates, evaluateDeclarativeGates } from "./gate.mjs";
@@ -153,10 +154,11 @@ function nowIso() {
 
 function makeRunId(workflowName) {
   const stamp = nowIso().replace(/[:.]/g, "-").slice(0, 19);
-  return `${stamp}_${workflowName}`;
+  return `${stamp}_${workflowName}_${randomUUID()}`;
 }
 
 function manifestPath(config, runId) {
+  if (!runId || /[\\/]/.test(runId) || runId === "." || runId === "..") throw new Error("Invalid run ID.");
   return resolve(config.runsDir ?? "runs", runId, "manifest.json");
 }
 
@@ -170,16 +172,40 @@ export function saveManifest(config, manifest) {
   manifest.updatedAt = nowIso();
   const dir = resolve(config.runsDir ?? "runs", manifest.runId);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  const path = manifestPath(config, manifest.runId);
+  const temporaryPath = join(dir, `manifest-${randomUUID()}.tmp`);
+  writeFileSync(temporaryPath, JSON.stringify(manifest, null, 2) + "\n");
+  renameSync(temporaryPath, path);
 }
 
-function makeContext(config, manifest) {
+/** Record a response and let the current step reconsider its result. */
+export function recordHumanInput(wf, runId, answer, config = loadConfig()) {
+  const manifest = loadManifest(config, runId);
+  const step = wf.steps[manifest.currentStepIndex];
+  const pause = step && manifest.envelopes[step.id];
+  if (manifest.workflow !== wf.name || manifest.status !== "needs_input" || pause?.status !== "needs_input") {
+    throw new Error(`Run "${runId}" is not waiting for human input in workflow "${wf.name}".`);
+  }
+  if (!answer.trim()) throw new Error("Human input cannot be empty.");
+  (manifest.humanInputs ??= []).push({
+    step: step.id,
+    question: pause.nextAction ?? pause.summary,
+    answer,
+    timestamp: nowIso(),
+  });
+  manifest.status = "running";
+  saveManifest(config, manifest);
+  return manifest;
+}
+
+function makeContext(config, manifest, stepId) {
   const runDir = resolve(config.runsDir ?? "runs", manifest.runId);
   return {
     runId: manifest.runId,
     runDir,
     config,
     dryRun: manifest.dryRun,
+    humanInput: manifest.humanInputs?.findLast((input) => input.step === stepId),
     readArtifact: (fileName) => JSON.parse(readFileSync(join(runDir, fileName), "utf8")),
     writeArtifact: (fileName, data) => {
       const p = join(runDir, fileName);
@@ -289,10 +315,11 @@ async function runStepGate(step, ctx) {
 /** Advance a run deterministically until the next LLM step, needs_input, failure, or completion. */
 export async function advanceRun(wf, runId, config = loadConfig()) {
   const manifest = loadManifest(config, runId);
-  const ctx = makeContext(config, manifest);
+  if (manifest.status === "needs_input" || manifest.status === "done") return manifest;
 
   while (manifest.currentStepIndex < wf.steps.length) {
     const step = wf.steps[manifest.currentStepIndex];
+    const ctx = makeContext(config, manifest, step.id);
 
     if (stepKind(step) === "llm") {
       const promptPath = resolvePromptPath(wf, step);
@@ -309,6 +336,7 @@ export async function advanceRun(wf, runId, config = loadConfig()) {
             promptFile: promptPath ? relative(resolve("."), promptPath) : null,
             inputPath: step.inputFile ? join(ctx.runDir, step.inputFile) : null,
             outputPath: step.outputFile ? join(ctx.runDir, step.outputFile) : null,
+            humanInput: ctx.humanInput,
             requiredFields: step.requiredFields ?? [],
             nextCommand: `npx agent-workflow gate ${step.id} ${manifest.runId}`,
           },
@@ -333,7 +361,7 @@ export async function advanceRun(wf, runId, config = loadConfig()) {
             runId: manifest.runId,
             step: step.id,
             summary: envelope.summary,
-            nextAction: envelope.nextAction ?? "Wait for human input, then resume with `npx agent-workflow next <runId>`.",
+            nextAction: envelope.nextAction ?? "Wait for human input, then record it with `npx agent-workflow answer <runId> <answerFile>` and resume with `next`.",
           },
           null,
           2,
@@ -384,7 +412,10 @@ export async function verifyLlmGate(wf, stepId, runId, config = loadConfig()) {
     throw new Error(`Expected current step "${step?.id ?? "none"}", got "${stepId}". Cannot skip steps.`);
   }
 
-  const ctx = makeContext(config, manifest);
+  if (manifest.status !== "waiting_for_llm" || stepKind(step) !== "llm") {
+    throw new Error("Run is not waiting for LLM output. Use next to resume after recording human input.");
+  }
+  const ctx = makeContext(config, manifest, step.id);
   const checks = await runStepGate(step, ctx);
   const gate = combineGates(checks);
 

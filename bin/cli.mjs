@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { cpSync, existsSync } from "node:fs";
+import { cpSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,6 +9,7 @@ import {
   loadManifest,
   loadWorkflows,
   runDoctor,
+  recordHumanInput,
   startRun,
   stepKind,
   verifyLlmGate,
@@ -31,6 +32,7 @@ function usage() {
   agent-workflow doctor [--workflows-dir <dir>]  Run deterministic preflight checks
   agent-workflow list   [--workflows-dir <dir>]  List available workflows
   agent-workflow start  [workflow] [--dry]       Start a run and advance until the first LLM step or completion
+  agent-workflow answer <runId> <answerFile>    Record a human response from a UTF-8 text file
   agent-workflow next   <runId>                  Resume an existing run
   agent-workflow gate   <stepId> <runId>         Verify an LLM step's output artifact and continue
   agent-workflow status [runId]                  Show status of one run or list recent runs`);
@@ -81,11 +83,25 @@ if (cmd === "start") {
   process.exit(process.exitCode ?? 0);
 }
 
+if (cmd === "answer") {
+  if (!arg1 || !arg2) usage();
+  const manifest = loadManifest(config, arg1);
+  const wf = workflows[manifest.workflow];
+  if (!wf) throw new Error(`Workflow "${manifest.workflow}" not found.`);
+  recordHumanInput(wf, arg1, readFileSync(arg2, "utf8"), config);
+  console.log(`Recorded human input. Run \`npx agent-workflow next ${arg1}\` to resume.`);
+  process.exit(0);
+}
+
 if (cmd === "next") {
   if (!arg1) usage();
   const manifest = loadManifest(config, arg1);
   const wf = workflows[manifest.workflow];
   if (!wf) throw new Error(`Workflow "${manifest.workflow}" not found.`);
+  if (manifest.status === "needs_input") {
+    console.error(`Run needs human input. Use \`npx agent-workflow answer ${arg1} <answerFile>\` first.`);
+    process.exit(1);
+  }
   await advanceRun(wf, arg1, config);
   process.exit(process.exitCode ?? 0);
 }
